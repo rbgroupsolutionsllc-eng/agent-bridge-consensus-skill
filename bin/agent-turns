@@ -96,10 +96,55 @@ resume_codex="${AGENT_BRIDGE_CODEX_RESUME:-0}"
 fallbacks="${AGENT_BRIDGE_FALLBACKS:-opencode,agy}"
 mkdir -p "$run_dir"
 
-# Session-wide provider failure tracking — any provider that fails is skipped for the rest of the session
-_failed_providers=" "
-mark_failed() { _failed_providers+="${1} "; echo "  provider unavailable for this session: $1" >&2; }
-is_failed()   { [[ "$_failed_providers" == *" ${1} "* ]]; }
+# Session-wide provider failure tracking (P0-1). A call that was killed by
+# our own timeout wrapper (`timeout -k 10 ...`: exit 124 = SIGTERM fired,
+# 137 = SIGKILL after the 10s grace period) is backed off for a bounded
+# window — a slow call once is not proof the provider is broken, and the
+# next round is often minutes away anyway. Any other failure (the CLI's own
+# error exit, empty/invalid output, auth problems we cannot distinguish
+# from other errors without parsing provider-specific text) keeps the
+# original, conservative behavior: skipped for the rest of the session,
+# because we have no signal that retrying it is safe. Real quota-aware
+# backoff (reading each provider's actual usage/reset) is a separate,
+# larger piece of work, not this fix.
+declare -A _failed_until
+declare -A _failed_kind
+TIMEOUT_BACKOFF="${AGENT_BRIDGE_TIMEOUT_BACKOFF:-$turn_timeout}"
+
+classify_failure() {
+  case "${1:-}" in
+    124|137) printf 'timeout' ;;
+    *)       printf 'unknown' ;;
+  esac
+}
+
+mark_failed() {
+  local provider="$1" rc="${2:-1}" kind until
+  kind="$(classify_failure "$rc")"
+  if [[ "$kind" == "timeout" ]]; then
+    until=$(( $(date +%s) + TIMEOUT_BACKOFF ))
+    echo "  provider unavailable: $provider ($kind, retry after ${TIMEOUT_BACKOFF}s)" >&2
+  else
+    until=0
+    echo "  provider unavailable for this session: $provider ($kind)" >&2
+  fi
+  _failed_until["$provider"]="$until"
+  _failed_kind["$provider"]="$kind"
+}
+
+is_failed() {
+  local provider="$1" until
+  until="${_failed_until[$provider]:-}"
+  [[ -n "$until" ]] || return 1
+  [[ "$until" == "0" ]] && return 0
+  if (( $(date +%s) < until )); then
+    return 0
+  fi
+  # Backoff window passed: the provider is eligible again.
+  unset "_failed_until[$provider]"
+  unset "_failed_kind[$provider]"
+  return 1
+}
 
 have_jq=0
 command -v jq >/dev/null 2>&1 && have_jq=1
@@ -503,13 +548,13 @@ call_claude() {
     rc=$?
     set -e
     if [[ $rc -ne 0 ]]; then
-      mark_failed claude
+      mark_failed claude "$rc"
       synth_block "$out" "claude CLI failed (exit=$rc, timeout=${turn_timeout}s); raw output: $raw"
       return 1
     fi
     result="$(jq -r '.result // empty' "$raw" 2>/dev/null || true)"
     if [[ -z "$result" ]]; then
-      mark_failed claude
+      mark_failed claude 1
       synth_block "$out" "claude returned unparseable/empty JSON; raw output: $raw"
       return 1
     fi
@@ -525,7 +570,7 @@ call_claude() {
     rc=$?
     set -e
     if [[ $rc -ne 0 ]]; then
-      mark_failed claude
+      mark_failed claude "$rc"
       synth_block "$out" "claude CLI failed (exit=$rc, timeout=${turn_timeout}s)"
       return 1
     fi
@@ -544,7 +589,7 @@ call_codex() {
   rc=$?
   set -e
   if [[ $rc -ne 0 || ! -s "$out" ]]; then
-    mark_failed codex
+    mark_failed codex "$rc"
     synth_block "$out" "codex CLI failed (exit=$rc, timeout=${turn_timeout}s) or wrote empty output"
     return 1
   fi
@@ -619,7 +664,7 @@ call_fallback() {
       return 0
     fi
     rm -f "$candidate"
-    mark_failed "$provider"
+    mark_failed "$provider" "$rc"
     echo "  fallback: $provider unavailable (exit=$rc)"
   done
   if [[ "$distinct_supported_count" -eq 0 ]]; then
@@ -657,7 +702,7 @@ call_judge() {
     jrc=$?
     set -e
     if [[ $jrc -ne 0 || ! -s "$out" ]] || ! validate_judge_protocol "$out"; then
-      mark_failed opencode
+      mark_failed opencode "$jrc"
       rm -f "$out"
     fi
   fi
@@ -670,7 +715,7 @@ call_judge() {
     jrc=$?
     set -e
     if [[ $jrc -ne 0 || ! -s "$out" ]] || ! validate_judge_protocol "$out"; then
-      mark_failed agy
+      mark_failed agy "$jrc"
       rm -f "$out"
     fi
   fi
