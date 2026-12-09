@@ -198,7 +198,7 @@ run_verify() {
   local round="$1" agent="$2" log rc
   log="$run_dir/verify-r${round}-${agent}.log"
   set +e
-  ( cd "$workspace" && timeout "$verify_timeout" bash -c "$verify_cmd" ) > "$log" 2>&1
+  ( cd "$workspace" && timeout -k 10 "$verify_timeout" bash -c "$verify_cmd" ) > "$log" 2>&1
   rc=$?
   set -e
   if [[ $rc -eq 0 ]]; then
@@ -431,7 +431,7 @@ call_claude() {
     cmd+=(--output-format json)
     [[ -n "$claude_session_id" ]] && cmd+=(--resume "$claude_session_id")
     set +e
-    ( cd "$workspace" && timeout "$turn_timeout" "${cmd[@]}" < "$prompt" > "$raw" )
+    ( cd "$workspace" && timeout -k 10 "$turn_timeout" "${cmd[@]}" < "$prompt" > "$raw" )
     rc=$?
     set -e
     if [[ $rc -ne 0 ]]; then
@@ -453,7 +453,7 @@ call_claude() {
   else
     cmd+=(--output-format text)
     set +e
-    ( cd "$workspace" && timeout "$turn_timeout" "${cmd[@]}" < "$prompt" > "$out" )
+    ( cd "$workspace" && timeout -k 10 "$turn_timeout" "${cmd[@]}" < "$prompt" > "$out" )
     rc=$?
     set -e
     if [[ $rc -ne 0 ]]; then
@@ -472,7 +472,7 @@ call_codex() {
     cmd=(codex --ask-for-approval never exec resume --last --cd "$workspace" --sandbox workspace-write)
   fi
   set +e
-  timeout "$turn_timeout" "${cmd[@]}" --output-last-message "$out" - < "$prompt"
+  timeout -k 10 "$turn_timeout" "${cmd[@]}" --output-last-message "$out" - < "$prompt"
   rc=$?
   set -e
   if [[ $rc -ne 0 || ! -s "$out" ]]; then
@@ -525,15 +525,15 @@ call_fallback() {
     set +e
     case "$provider" in
       opencode)
-        timeout "$turn_timeout" "$script_dir/ask-opencode" "$workspace" "$prompt" "$candidate"
+        timeout -k 10 "$turn_timeout" "$script_dir/ask-opencode" "$workspace" "$prompt" "$candidate"
         rc=$?
         ;;
       agy|antigravity)
-        timeout "$turn_timeout" "$script_dir/ask-antigravity" "$workspace" "$prompt" "$candidate"
+        timeout -k 10 "$turn_timeout" "$script_dir/ask-antigravity" "$workspace" "$prompt" "$candidate"
         rc=$?
         ;;
       ks|ksserver)
-        timeout "$turn_timeout" "$script_dir/ask-ks" "$workspace" "$prompt" "$candidate"
+        timeout -k 10 "$turn_timeout" "$script_dir/ask-ks" "$workspace" "$prompt" "$candidate"
         rc=$?
         ;;
       *)
@@ -585,7 +585,7 @@ call_judge() {
   if ! is_failed opencode; then
     echo "  escalating to OpenCode judge..."
     set +e
-    timeout "$turn_timeout" "$script_dir/ask-opencode" "$workspace" "$prompt" "$out"
+    timeout -k 10 "$turn_timeout" "$script_dir/ask-opencode" "$workspace" "$prompt" "$out"
     jrc=$?
     set -e
     if [[ $jrc -ne 0 || ! -s "$out" ]] || ! validate_judge_protocol "$out"; then
@@ -598,7 +598,7 @@ call_judge() {
     echo "  judge: OpenCode unavailable, trying agy..."
     rm -f "$out"
     set +e
-    timeout "$turn_timeout" "$script_dir/ask-antigravity" "$workspace" "$prompt" "$out"
+    timeout -k 10 "$turn_timeout" "$script_dir/ask-antigravity" "$workspace" "$prompt" "$out"
     jrc=$?
     set -e
     if [[ $jrc -ne 0 || ! -s "$out" ]] || ! validate_judge_protocol "$out"; then
