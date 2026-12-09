@@ -137,15 +137,26 @@ Rules:
 - If you DISAGREE: one concrete reason + one proposed correction.
 EOF
 
+# Paths, backticked identifiers, numbers and known file extensions that a
+# truncated fallback excerpt must not silently drop (P0-2).
+MUST_KEEP_RE='([[:alnum:]_.-]+/)+[[:alnum:]_.-]+|`[^`]+`|[0-9]+(\.[0-9]+)?%?|[[:alnum:]_-]+\.(tsx?|jsx?|mjs|css|html|md|json|py|sh|go|rs|java|kt|ya?ml|toml)'
+
 extract_block() {
   local file="$1" block
   block="$(grep -E '^(STATUS|CHANGED|EVIDENCE|NEXT|HANDOFF):' "$file" | head -5 || true)"
   if [[ -n "$block" ]]; then
     printf '%s\n' "$block"
-  else
-    echo "[no protocol block found; head of raw output]"
-    head -c "$fallback_chars" "$file"
-    echo
+    return
+  fi
+  echo "[no protocol block found; head of raw output]"
+  local truncated
+  truncated="$(head -c "$fallback_chars" "$file")"
+  printf '%s\n' "$truncated"
+  if [[ "$(wc -c < "$file")" -gt "$fallback_chars" ]]; then
+    local kept lost
+    kept="$(grep -oE "$MUST_KEEP_RE" <<< "$truncated" 2>/dev/null | sort -u)"
+    lost="$(comm -23 <(grep -oE "$MUST_KEEP_RE" "$file" 2>/dev/null | sort -u) <(printf '%s\n' "$kept") 2>/dev/null || true)"
+    [[ -n "$lost" ]] && printf '\n[truncated; identifiers/paths past the cut: %s]\n' "$(printf '%s' "$lost" | tr '\n' ' ')"
   fi
 }
 
@@ -254,6 +265,63 @@ build_prompt() {
     echo "# Your turn"
     printf '%s\n' "$@"
   } > "$out"
+}
+
+# --- P0 observability & touched-file ledger -------------------------------
+
+# Content fingerprint ("checksum path") of every file in the workspace,
+# one per line, sorted; empty when the workspace does not exist. A path
+# whose content is unchanged produces the same line both times, so
+# comm -13 between a "before" and "after" snapshot yields exactly the
+# paths that were created or whose content changed — including a path
+# that was already dirty from an earlier round and gets touched again.
+# Works whether or not the workspace is a git repo; only .git itself is
+# excluded. Uses cksum (POSIX, present on both GNU and BSD systems) rather
+# than git status, which cannot tell a re-edited-but-still-dirty file from
+# an untouched one.
+snapshot_dirty() {
+  [[ -d "$workspace" ]] || return 0
+  find "$workspace" \( -path "$workspace/.git" -o -path "$workspace/.git/*" \) -prune -o -type f -print0 2>/dev/null |
+    while IFS= read -r -d '' f; do
+      printf '%s %s\n' "$(cksum < "$f" 2>/dev/null)" "$f"
+    done | sort
+}
+
+touched_log="$run_dir/touched.log"
+
+# Appends which files changed during one role's call this round (the delta
+# between snapshot_dirty before and after the call) to a per-run ledger, and
+# echoes that delta so the caller can compare it against the other role's.
+record_touched() {
+  local round="$1" role="$2" provider="$3" before="$4" after new
+  after="$(snapshot_dirty)"
+  # Strip the "checksum bytecount " prefix cksum adds, leaving just the path;
+  # both fields are non-space tokens so this is safe even for paths with
+  # spaces in them.
+  new="$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after") 2>/dev/null | sed -E 's/^[^[:space:]]+ [^[:space:]]+ //' || true)"
+  [[ -n "$new" ]] || return 0
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && printf 'round %s %s (%s): %s\n' "$round" "$role" "$provider" "$f" >> "$touched_log"
+  done <<< "$new"
+  printf '%s\n' "$new"
+}
+
+status_file="$run_dir/STATUS.md"
+
+# Rewrites a small live-status file a human can `watch cat` or `tail -f`
+# while the run is in progress.
+write_status() {
+  local round="$1" stage="$2" provider="${3:-}" state="${4:-}"
+  cat > "$status_file" <<EOF
+# Agent Bridge Consensus — live status
+Run: $run_dir
+Goal: $goal
+Round: $round/$rounds
+Stage: $stage
+Last provider: ${provider:-·}
+Last status: ${state:-·}
+Updated: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+EOF
 }
 
 claude_session_id=""
@@ -629,8 +697,12 @@ for ((round=1; round<=rounds; round++)); do
   round_verify_failed=0
   impl_provider=""
   review_provider=""
+  impl_touched=""
+  rev_touched=""
 
   printf '\n=== Round %d: Claude ===\n' "$round"
+  write_status "$round" "implementer running"
+  c_before="$(snapshot_dirty)"
   c_prompt="$run_dir/round-${round}-claude.prompt.md"
   c_out="$run_dir/round-${round}-claude.out.md"
   build_prompt "$c_prompt" "implementer/planner" "" \
@@ -651,9 +723,13 @@ for ((round=1; round<=rounds; round++)); do
   push_handoff "Round $round - Implementer ($impl_provider)" "$c_out"
   claude_status="$(get_status "$c_out")"
   echo "  claude STATUS: ${claude_status:-?}"
+  impl_touched="$(record_touched "$round" "implementer" "$impl_provider" "$c_before")"
+  write_status "$round" "implementer done" "$impl_provider" "$claude_status"
   [[ -n "$verify_cmd" ]] && changed_something "$c_out" && run_verify "$round" "$impl_provider"
 
   printf '\n=== Round %d: Codex ===\n' "$round"
+  write_status "$round" "reviewer running"
+  x_before="$(snapshot_dirty)"
   x_prompt="$run_dir/round-${round}-codex.prompt.md"
   x_out="$run_dir/round-${round}-codex.out.md"
   verify_hint="Independently verify the latest implementer's claim. Respond VERIFIED only if you checked it yourself."
@@ -696,6 +772,12 @@ for ((round=1; round<=rounds; round++)); do
   push_handoff "Round $round - Reviewer ($review_provider)" "$x_out"
   codex_status="$(get_status "$x_out")"
   echo "  codex STATUS: ${codex_status:-?}"
+  rev_touched="$(record_touched "$round" "reviewer" "$review_provider" "$x_before")"
+  write_status "$round" "reviewer done" "$review_provider" "$codex_status"
+  if [[ -n "$impl_touched" && -n "$rev_touched" ]]; then
+    overlap="$(comm -12 <(printf '%s\n' "$impl_touched" | sort -u) <(printf '%s\n' "$rev_touched" | sort -u) 2>/dev/null || true)"
+    [[ -n "$overlap" ]] && push_note "FILE OVERLAP (round $round): reviewer ($review_provider) touched file(s) the implementer ($impl_provider) also touched this round: $(printf '%s' "$overlap" | tr '\n' ' ')"
+  fi
   [[ -n "$verify_cmd" ]] && changed_something "$x_out" && run_verify "$round" "$review_provider"
 
   # Defense in depth: even if selection logic above is ever bypassed, never
@@ -731,6 +813,7 @@ for ((round=1; round<=rounds; round++)); do
   esac
 done
 
+write_status "$round" "done: $final_state"
 echo
 echo "=== Done: $final_state ==="
 [[ "$resume_claude" == "1" ]] && echo "Total Claude cost: \$${total_cost}"
