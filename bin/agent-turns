@@ -118,8 +118,28 @@ classify_failure() {
   esac
 }
 
+failures_log="$run_dir/failures.log"
+
+# Appends the exit code, classification and (if captured) the last lines of
+# stderr for one failure to a per-run evidence log. Purely passive: nothing
+# here changes routing. The point is that ordinary runs accumulate real
+# provider error text over time, so a quota/auth regex can eventually be
+# written against actual evidence instead of guessed.
+record_failure_evidence() {
+  local provider="$1" rc="$2" kind="$3" errfile="${4:-}"
+  {
+    printf '## %s exit=%s kind=%s at=%s\n' "$provider" "$rc" "$kind" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    if [[ -n "$errfile" && -s "$errfile" ]]; then
+      tail -n 20 "$errfile"
+    else
+      echo "(no stderr captured)"
+    fi
+    echo
+  } >> "$failures_log"
+}
+
 mark_failed() {
-  local provider="$1" rc="${2:-1}" kind until
+  local provider="$1" rc="${2:-1}" errfile="${3:-}" kind until
   kind="$(classify_failure "$rc")"
   if [[ "$kind" == "timeout" ]]; then
     until=$(( $(date +%s) + TIMEOUT_BACKOFF ))
@@ -130,6 +150,7 @@ mark_failed() {
   fi
   _failed_until["$provider"]="$until"
   _failed_kind["$provider"]="$kind"
+  record_failure_evidence "$provider" "$rc" "$kind" "$errfile"
 }
 
 is_failed() {
@@ -144,6 +165,33 @@ is_failed() {
   unset "_failed_until[$provider]"
   unset "_failed_kind[$provider]"
   return 1
+}
+
+# Optional, opt-in external quota signal (AGENT_BRIDGE_QUOTA_HOOK). The hook
+# can only ever SUBTRACT availability, never add it, and nothing here is
+# cached — it is re-run on every attempt, since quota can free up at any
+# time and the hook is the live source of truth:
+#   exit 0  -> no opinion; proceed exactly as if there were no hook.
+#   exit 2  -> this provider is quota-blocked right now; skip this attempt.
+#   anything else (not found, crashed, timed out) -> the hook itself is
+#   malfunctioning; ignored, run behaves as if unconfigured. This keeps a
+#   broken hook from ever blocking a provider it had no real opinion on.
+quota_hook_blocked() {
+  local provider="$1" hook="${AGENT_BRIDGE_QUOTA_HOOK:-}" rc
+  [[ -n "$hook" ]] || return 1
+  set +e
+  timeout -k 2 "${AGENT_BRIDGE_QUOTA_HOOK_TIMEOUT:-5}" "$hook" "$provider" >/dev/null 2>&1
+  rc=$?
+  set -e
+  [[ "$rc" == "2" ]]
+}
+
+# Convenience combinator for the single-provider call sites (call_claude,
+# call_codex, the judge escalation order): unavailable either because it
+# failed this session/backoff window, or because the quota hook says so
+# right now.
+provider_unavailable() {
+  is_failed "$1" || quota_hook_blocked "$1"
 }
 
 have_jq=0
@@ -537,24 +585,25 @@ judge_summary() {
 }
 
 call_claude() {
-  local prompt="$1" out="$2" raw="$2.json" rc result cost
-  is_failed claude && return 1
+  local prompt="$1" out="$2" raw="$2.json" err="$2.stderr" rc result cost
+  provider_unavailable claude && return 1
   local -a cmd=(claude -p --permission-mode acceptEdits --add-dir "$workspace")
   if [[ "$resume_claude" == "1" ]]; then
     cmd+=(--output-format json)
     [[ -n "$claude_session_id" ]] && cmd+=(--resume "$claude_session_id")
     set +e
-    ( cd "$workspace" && timeout -k 10 "$turn_timeout" "${cmd[@]}" < "$prompt" > "$raw" )
+    ( cd "$workspace" && timeout -k 10 "$turn_timeout" "${cmd[@]}" < "$prompt" > "$raw" 2>"$err" )
     rc=$?
     set -e
+    [[ -s "$err" ]] && cat "$err" >&2
     if [[ $rc -ne 0 ]]; then
-      mark_failed claude "$rc"
+      mark_failed claude "$rc" "$err"
       synth_block "$out" "claude CLI failed (exit=$rc, timeout=${turn_timeout}s); raw output: $raw"
       return 1
     fi
     result="$(jq -r '.result // empty' "$raw" 2>/dev/null || true)"
     if [[ -z "$result" ]]; then
-      mark_failed claude 1
+      mark_failed claude 1 "$err"
       synth_block "$out" "claude returned unparseable/empty JSON; raw output: $raw"
       return 1
     fi
@@ -566,11 +615,12 @@ call_claude() {
   else
     cmd+=(--output-format text)
     set +e
-    ( cd "$workspace" && timeout -k 10 "$turn_timeout" "${cmd[@]}" < "$prompt" > "$out" )
+    ( cd "$workspace" && timeout -k 10 "$turn_timeout" "${cmd[@]}" < "$prompt" > "$out" 2>"$err" )
     rc=$?
     set -e
+    [[ -s "$err" ]] && cat "$err" >&2
     if [[ $rc -ne 0 ]]; then
-      mark_failed claude "$rc"
+      mark_failed claude "$rc" "$err"
       synth_block "$out" "claude CLI failed (exit=$rc, timeout=${turn_timeout}s)"
       return 1
     fi
@@ -578,18 +628,19 @@ call_claude() {
 }
 
 call_codex() {
-  local prompt="$1" out="$2" rc
-  is_failed codex && return 1
+  local prompt="$1" out="$2" err="$2.stderr" rc
+  provider_unavailable codex && return 1
   local -a cmd=(codex --ask-for-approval never exec --cd "$workspace" --sandbox workspace-write)
   if [[ "$resume_codex" == "1" ]]; then
     cmd=(codex --ask-for-approval never exec resume --last --cd "$workspace" --sandbox workspace-write)
   fi
   set +e
-  timeout -k 10 "$turn_timeout" "${cmd[@]}" --output-last-message "$out" - < "$prompt"
+  timeout -k 10 "$turn_timeout" "${cmd[@]}" --output-last-message "$out" - < "$prompt" 2>"$err"
   rc=$?
   set -e
+  [[ -s "$err" ]] && cat "$err" >&2
   if [[ $rc -ne 0 || ! -s "$out" ]]; then
-    mark_failed codex "$rc"
+    mark_failed codex "$rc" "$err"
     synth_block "$out" "codex CLI failed (exit=$rc, timeout=${turn_timeout}s) or wrote empty output"
     return 1
   fi
@@ -601,7 +652,7 @@ call_fallback() {
   # reviewer for the same round. Exclusion is round-scoped and MUST NOT be
   # recorded via mark_failed: an excluded provider did not fail, and must
   # remain eligible for other rounds/roles where independence is not at risk.
-  local role="$1" prompt="$2" out="$3" exclude provider rc candidate
+  local role="$1" prompt="$2" out="$3" exclude provider rc candidate err
   exclude="$(normalize_provider "${4:-}")"
   local -a providers
   IFS=',' read -r -a providers <<< "$fallbacks"
@@ -628,25 +679,30 @@ call_fallback() {
       echo "  fallback: skipping $provider (unavailable this session)"
       continue
     fi
+    if quota_hook_blocked "$provider"; then
+      echo "  fallback: skipping $provider (quota hook signaled busy)"
+      continue
+    fi
     if [[ -n "$exclude" && "$provider" == "$exclude" ]]; then
       echo "  fallback: skipping $provider (already participated this round as a different role; independent review requires a distinct provider identity)"
       continue
     fi
     echo "  fallback: trying $provider for $role..."
     candidate="${out}.fallback.$$"
-    rm -f "$candidate"
+    err="${candidate}.stderr"
+    rm -f "$candidate" "$err"
     set +e
     case "$provider" in
       opencode)
-        timeout -k 10 "$turn_timeout" "$script_dir/ask-opencode" "$workspace" "$prompt" "$candidate"
+        timeout -k 10 "$turn_timeout" "$script_dir/ask-opencode" "$workspace" "$prompt" "$candidate" 2>"$err"
         rc=$?
         ;;
       agy|antigravity)
-        timeout -k 10 "$turn_timeout" "$script_dir/ask-antigravity" "$workspace" "$prompt" "$candidate"
+        timeout -k 10 "$turn_timeout" "$script_dir/ask-antigravity" "$workspace" "$prompt" "$candidate" 2>"$err"
         rc=$?
         ;;
       ks|ksserver)
-        timeout -k 10 "$turn_timeout" "$script_dir/ask-ks" "$workspace" "$prompt" "$candidate"
+        timeout -k 10 "$turn_timeout" "$script_dir/ask-ks" "$workspace" "$prompt" "$candidate" 2>"$err"
         rc=$?
         ;;
       *)
@@ -655,6 +711,7 @@ call_fallback() {
         ;;
     esac
     set -e
+    [[ -s "$err" ]] && cat "$err" >&2
 
     if [[ $rc -eq 0 && -s "$candidate" ]] && validate_turn_protocol "$candidate"; then
       mv "$candidate" "$out"
@@ -664,7 +721,7 @@ call_fallback() {
       return 0
     fi
     rm -f "$candidate"
-    mark_failed "$provider" "$rc"
+    mark_failed "$provider" "$rc" "$err"
     echo "  fallback: $provider unavailable (exit=$rc)"
   done
   if [[ "$distinct_supported_count" -eq 0 ]]; then
@@ -692,30 +749,32 @@ call_judge() {
     echo "Rules: exactly one VERDICT line, containing one allowed value only (no extra words, no trailing punctuation). No narration, no Markdown fences, no lines other than the protocol fields."
   } > "$prompt"
 
-  local jrc
-  rm -f "$out"
+  local jrc err="${out}.stderr"
+  rm -f "$out" "$err"
   # Primary judge: OpenCode
-  if ! is_failed opencode; then
+  if ! provider_unavailable opencode; then
     echo "  escalating to OpenCode judge..."
     set +e
-    timeout -k 10 "$turn_timeout" "$script_dir/ask-opencode" "$workspace" "$prompt" "$out"
+    timeout -k 10 "$turn_timeout" "$script_dir/ask-opencode" "$workspace" "$prompt" "$out" 2>"$err"
     jrc=$?
     set -e
+    [[ -s "$err" ]] && cat "$err" >&2
     if [[ $jrc -ne 0 || ! -s "$out" ]] || ! validate_judge_protocol "$out"; then
-      mark_failed opencode "$jrc"
+      mark_failed opencode "$jrc" "$err"
       rm -f "$out"
     fi
   fi
   # Fallback judge: agy
-  if [[ ! -s "$out" ]] && is_failed opencode && ! is_failed agy; then
+  if [[ ! -s "$out" ]] && provider_unavailable opencode && ! provider_unavailable agy; then
     echo "  judge: OpenCode unavailable, trying agy..."
-    rm -f "$out"
+    rm -f "$out" "$err"
     set +e
-    timeout -k 10 "$turn_timeout" "$script_dir/ask-antigravity" "$workspace" "$prompt" "$out"
+    timeout -k 10 "$turn_timeout" "$script_dir/ask-antigravity" "$workspace" "$prompt" "$out" 2>"$err"
     jrc=$?
     set -e
+    [[ -s "$err" ]] && cat "$err" >&2
     if [[ $jrc -ne 0 || ! -s "$out" ]] || ! validate_judge_protocol "$out"; then
-      mark_failed agy "$jrc"
+      mark_failed agy "$jrc" "$err"
       rm -f "$out"
     fi
   fi
