@@ -19,11 +19,35 @@ mkdir -p "$(dirname "$output_file")"
 tmp_output="${output_file}.tmp.$$"
 trap 'rm -f "$tmp_output"' EXIT
 
+# Model-catalog auto-discovery (P2), same rationale as ask-opencode: the
+# hardcoded default above was verified to no longer appear in `agy
+# models`' live output. Only second-guess it when the caller did NOT
+# explicitly choose a model (no env override, no [agy:model] directive) —
+# an explicit choice is trusted as-is, never overridden. `agy models`
+# prints "id<TAB>display name"; the configured default uses the
+# display-name form, so compare/fall back on that column. If the catalog
+# call fails or times out, change nothing.
+if [[ -z "${AGENT_BRIDGE_ANTIGRAVITY_MODEL:-}" ]]; then
+  catalog="$(timeout -k 2 15 agy models 2>/dev/null | cut -f2 || true)"
+  if [[ -n "$catalog" ]] && ! grep -qxF "$model" <<< "$catalog"; then
+    fallback_model="$(head -1 <<< "$catalog")"
+    echo "ask-antigravity: configured model '$model' not in current catalog; falling back to '$fallback_model'" >&2
+    model="$fallback_model"
+  fi
+fi
+
 skill_dir="$HOME/.local/share/agent-bridge"
-cmd=(agy --print --model "$model" --add-dir "$workspace")
+cmd=(agy --model "$model" --add-dir "$workspace")
 [[ -d "$skill_dir" ]] && cmd+=(--add-dir "$skill_dir")
 
-"${cmd[@]}" < "$prompt_file" > "$tmp_output"
+# `--print`/`-p` is NOT a boolean flag on the installed CLI: it always
+# consumes the very next argv token as the literal prompt and never reads
+# one from stdin (verified: `agy --print --model ... < file` makes --print
+# swallow "--model" as the prompt, regardless of flag order). The prompt
+# must be attached to --print as its value instead.
+cmd+=("--print=$(cat "$prompt_file")")
+
+"${cmd[@]}" > "$tmp_output"
 
 [[ -s "$tmp_output" ]] || { echo "agy returned empty output (model: $model)" >&2; exit 1; }
 # Coarse pre-check only: fail fast when no protocol field is present at all.

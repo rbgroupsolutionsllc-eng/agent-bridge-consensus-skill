@@ -152,6 +152,13 @@ EOF
 cat > "$mockbin/opencode" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+# ask-opencode's model-catalog auto-discovery probe (P2) calls `opencode
+# models` before the real turn; answer it without touching the turn
+# counters below, so existing call-count assertions are unaffected.
+if [[ "${1:-}" == "models" ]]; then
+  printf '%s\n' "opencode-go/minimax-m3"
+  exit 0
+fi
 count_file="${MOCK_STATE}/opencode-count"
 count=0
 [[ -f "$count_file" ]] && count="$(cat "$count_file")"
@@ -256,6 +263,13 @@ EOF
 cat > "$mockbin/agy" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+# ask-antigravity's model-catalog auto-discovery probe (P2) calls `agy
+# models` before the real turn; answer it without touching the turn
+# counters below, so existing call-count assertions are unaffected.
+if [[ "${1:-}" == "models" ]]; then
+  printf '%s\t%s\n' "gemini-3-5-flash-medium" "Gemini 3.5 Flash (Medium)"
+  exit 0
+fi
 count_file="${MOCK_STATE}/agy-count"
 count=0
 [[ -f "$count_file" ]] && count="$(cat "$count_file")"

@@ -15,15 +15,45 @@ variant="${AGENT_BRIDGE_OPENCODE_VARIANT:-}"
 [[ -d "$workspace" ]] || { echo "Workspace not found: $workspace" >&2; exit 2; }
 [[ -f "$prompt_file" ]] || { echo "Prompt file not found: $prompt_file" >&2; exit 2; }
 
-cmd=(opencode run --pure --dir "$workspace" --model "$model")
+# Model-catalog auto-discovery (P2): the hardcoded default model name
+# above goes stale as the provider's own catalog changes (verified: it was
+# no longer in `opencode models`' live output). Only second-guess it when
+# the caller did NOT explicitly choose a model (no env override, no
+# [opencode:model] directive) — an explicit choice is trusted as-is, never
+# overridden. Fall back to the first model actually offered right now if
+# the default is gone; if the catalog call itself fails or times out,
+# change nothing — fail open to the originally configured model rather
+# than block a turn on a catalog lookup.
+if [[ -z "${AGENT_BRIDGE_OPENCODE_MODEL:-}" ]]; then
+  catalog="$(timeout -k 2 10 opencode models 2>/dev/null || true)"
+  if [[ -n "$catalog" ]] && ! grep -qxF "$model" <<< "$catalog"; then
+    # Picking the catalog's literal first entry is NOT safe here: verified
+    # live, it landed on a "deep-research" model that never returned within
+    # 120s on a one-line prompt (those run multi-step research, not a plain
+    # completion). Prefer the "opencode/*-free" namespace instead — the
+    # provider's own always-available tier, verified live to answer a
+    # trivial prompt correctly in a few seconds — and explicitly avoid
+    # deep-research entries if that preferred pick isn't available either.
+    fallback_model="$(grep -v 'deep-research' <<< "$catalog" | grep -E '^opencode/.*-free$' | head -1)"
+    [[ -n "$fallback_model" ]] || fallback_model="$(grep -v 'deep-research' <<< "$catalog" | head -1)"
+    [[ -n "$fallback_model" ]] || fallback_model="$(head -1 <<< "$catalog")"
+    echo "ask-opencode: configured model '$model' not in current catalog; falling back to '$fallback_model'" >&2
+    model="$fallback_model"
+  fi
+fi
+
+# `opencode run` has no --dir/--pure flag on the installed CLI (both are
+# "Unrecognized flag" there); it operates on the current directory, same
+# as how call_claude/call_codex scope their own CLI calls in bin/agent-turns.
+cmd=(opencode run --model "$model")
 [[ -n "$variant" ]] && cmd+=(--variant "$variant")
 
 if [[ -n "$output_file" ]]; then
   tmp_output="${output_file}.tmp.$$"
   trap 'rm -f "$tmp_output"' EXIT
-  "${cmd[@]}" "$(cat "$prompt_file")" > "$tmp_output"
+  ( cd "$workspace" && "${cmd[@]}" "$(cat "$prompt_file")" ) > "$tmp_output"
   [[ -s "$tmp_output" ]] || { echo "OpenCode returned empty output with model: $model" >&2; exit 1; }
   mv "$tmp_output" "$output_file"
 else
-  "${cmd[@]}" "$(cat "$prompt_file")"
+  ( cd "$workspace" && "${cmd[@]}" "$(cat "$prompt_file")" )
 fi
